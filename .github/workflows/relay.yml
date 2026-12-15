@@ -1,0 +1,61 @@
+# 하루 한 번 공공데이터포털에서 지원사업 전체를 받아, 앱이 받을 파일을 gh-pages 브랜치에 올립니다.
+# 실패하면 아무것도 올리지 않으므로 어제 자료가 그대로 남고, GitHub 이 저장소 주인에게 실패 메일을 보냅니다.
+name: relay
+
+on:
+  schedule:
+    - cron: "0 20 * * *"   # 매일 05:00 KST (UTC 20:00). GitHub 사정으로 수십 분 늦을 수 있습니다.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: relay
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 지금 게시된 파일 받기
+        run: |
+          if git ls-remote --exit-code --heads origin gh-pages > /dev/null; then
+            git fetch --depth=1 origin gh-pages
+            git worktree add --detach site FETCH_HEAD
+          else
+            echo "gh-pages 브랜치가 아직 없습니다. 처음 올립니다."
+            mkdir site
+          fi
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: 받아서 변환하기
+        env:
+          GOV24_SERVICE_KEY: ${{ secrets.GOV24_SERVICE_KEY }}
+        run: ./gradlew --no-daemon -q :relay:test :relay:run --args="--prev $PWD/site --out $PWD/out"
+
+      - name: gh-pages 에 올리기
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(jq -r .version out/v1/meta.json)
+          cd out
+          git init -q -b gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "자료 $version"
+          # 매일 2.5MB 씩 쌓이지 않도록 이력 없이 커밋 하나로 덮어씁니다.
+          git push -q --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" gh-pages
+          # Pages 가 켜져 있으면 바로 다시 게시하도록 요청합니다(켜기 전 첫 실행에서는 실패해도 됩니다).
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" > /dev/null || echo "Pages 가 아직 켜지지 않았습니다."
+          echo "### 자료 $version 게시" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"전체 \(.count)건, 변경분 \(.deltas | length)개"' v1/meta.json >> "$GITHUB_STEP_SUMMARY"
